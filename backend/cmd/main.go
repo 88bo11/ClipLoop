@@ -6,14 +6,24 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
 	"cliploop/internal/config"
 	"cliploop/internal/db"
 	"cliploop/internal/handler"
+	"cliploop/internal/metrics"
 	"cliploop/internal/middleware"
 	"cliploop/internal/repo"
 	"cliploop/internal/service"
 )
+
+// boolToFloat 把 bool 转成 Gauge 需要的 1/0。
+func boolToFloat(b bool) float64 {
+	if b {
+		return 1
+	}
+	return 0
+}
 
 // main 只做装配：读配置 → 建连接 → new repo → new service → new handler → 挂路由。
 // 依赖的方向永远单向：handler → service → repo → gorm/redis，上层构造下层并注入。
@@ -27,9 +37,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("init db: %v", err)
 	}
+	metrics.DependencyUp.WithLabelValues("mysql").Set(1) // 失败已 Fatal，走到这里必为 1
 
 	// Redis 是可选项：连不上会打 warn 但继续启动，相关接口自动回退 MySQL
-	rdb := db.NewRedis(cfg)
+	rdb, redisUp := db.NewRedis(cfg)
+	metrics.DependencyUp.WithLabelValues("redis").Set(boolToFloat(redisUp))
 
 	// 依赖注入：repo 是数据访问，service 是业务，handler 是 HTTP 壳
 	userRepo := repo.NewUserRepo(gdb)
@@ -49,6 +61,10 @@ func main() {
 
 	//起gin
 	r := gin.Default()
+	r.Use(metrics.GinMiddleware()) // 在路由注册前挂载，覆盖所有后续路由
+
+	// Prometheus 暴露端点：promhttp.Handler() 用默认 Registry，和 promauto 一致；放组外避免被鉴权拦
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
 	// multipart 请求在内存里缓冲的上限；超过的部分 gin 会写临时文件，不影响功能
 	r.MaxMultipartMemory = 50 << 20

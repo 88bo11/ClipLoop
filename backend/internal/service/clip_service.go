@@ -19,6 +19,7 @@ import (
 	"gorm.io/gorm"
 
 	"cliploop/internal/db"
+	"cliploop/internal/metrics"
 	"cliploop/internal/model"
 	"cliploop/internal/repo"
 )
@@ -64,6 +65,7 @@ func (s *ClipService) Publish(ctx context.Context, userID uint, fh *multipart.Fi
 	if err := saveUpload(fh, filepath.Join(dir, name)); err != nil {
 		return nil, err
 	}
+	metrics.UploadBytesTotal.Add(float64(fh.Size)) // 落盘成功后累加上传字节
 
 	// ③ 写库。play_url 存「相对 /static 的路径」而不是磁盘绝对路径，
 	// 前端拿到后直接 <video src>，Vite 的 /static 代理会转发到本服务。
@@ -85,6 +87,7 @@ func (s *ClipService) Publish(ctx context.Context, userID uint, fh *multipart.Fi
 	// 顺手裁剪掉 1000 条以外的老成员，防止 ZSET 无限膨胀。
 	if s.rdb != nil {
 		if err := s.rdb.ZAdd(ctx, db.KeyTimeline, redis.Z{Score: float64(now), Member: clipIDStr(clip.ID)}).Err(); err != nil {
+			metrics.DegradeTotal.WithLabelValues("timeline_write", "error").Inc()
 			log.Printf("warn: ZADD timeline 失败(clip=%d): %v", clip.ID, err)
 		} else {
 			s.rdb.ZRemRangeByRank(ctx, db.KeyTimeline, 0, -int64(db.TimelineMaxLen+1))
@@ -108,17 +111,22 @@ func (s *ClipService) Feed(ctx context.Context, cursor int64, limit int) ([]mode
 		ids, err := s.rdb.ZRevRangeByScore(ctx, db.KeyTimeline, &redis.ZRangeBy{
 			Max: max, Min: "-inf", Offset: 0, Count: int64(limit),
 		}).Result()
-		if err == nil && len(ids) > 0 {
+		if err != nil {
+			// Redis 报错（挂了/超时）：gauge 置 0，记降级，回退 MySQL
+			metrics.DependencyUp.WithLabelValues("redis").Set(0)
+			metrics.DegradeTotal.WithLabelValues("feed", "error").Inc()
+			log.Printf("warn: timeline 读 Redis 失败，回退 MySQL: %v", err)
+		} else if len(ids) == 0 {
+			// Redis 活着但时间线为空（如重启后还没人发视频）：gauge 置 1，记 empty 降级
+			metrics.DependencyUp.WithLabelValues("redis").Set(1)
+			metrics.DegradeTotal.WithLabelValues("feed", "empty").Inc()
+		} else {
+			metrics.DependencyUp.WithLabelValues("redis").Set(1)
 			views := s.hydrate(ctx, ids)
 			return views, nextCursor(views, limit), nil
 		}
-		// 两种情况都会落到下面的 MySQL 兜底：
-		//   a) Redis 报错（挂了/超时）；
-		//   b) Redis 活着但时间线是空的 —— 典型场景是 Redis 重启后还没人发新视频。
+		// 上面 error / empty 两种情况都落到下面的 MySQL 兜底。
 		// 吞掉错误细节只打日志，Feed 永远能出数据，这就是「可降级」。
-		if err != nil {
-			log.Printf("warn: timeline 读 Redis 失败，回退 MySQL: %v", err)
-		}
 	}
 
 	// MySQL 游标兜底：ORDER BY created_at DESC, id DESC + created_at < cursor
@@ -139,6 +147,7 @@ func (s *ClipService) hydrate(ctx context.Context, ids []string) []model.ClipVie
 	if err != nil {
 		// hydration 失败说明 MySQL 出问题了，Redis 里的 ID 没法还原成完整数据；
 		// 返回空页比报错好 —— 前端表现为「这一页刷不出来」，不炸
+		metrics.DegradeTotal.WithLabelValues("hydration", "error").Inc()
 		log.Printf("warn: hydration 查 MySQL 失败: %v", err)
 		return nil
 	}
@@ -179,16 +188,21 @@ func (s *ClipService) Detail(ctx context.Context, clipID, viewerID uint) (*model
 func (s *ClipService) Hot(ctx context.Context, limit int) ([]model.ClipView, error) {
 	if s.rdb != nil {
 		zs, err := s.rdb.ZRevRangeWithScores(ctx, db.KeyHot, 0, int64(limit)-1).Result()
-		if err == nil && len(zs) > 0 {
+		if err != nil {
+			metrics.DependencyUp.WithLabelValues("redis").Set(0)
+			metrics.DegradeTotal.WithLabelValues("hot", "error").Inc()
+			log.Printf("warn: hot 读 Redis 失败，回退 MySQL: %v", err)
+		} else if len(zs) == 0 {
+			metrics.DependencyUp.WithLabelValues("redis").Set(1)
+			metrics.DegradeTotal.WithLabelValues("hot", "empty").Inc()
+		} else {
+			metrics.DependencyUp.WithLabelValues("redis").Set(1)
 			ids := make([]string, 0, len(zs))
 			for _, z := range zs {
 				// WITHSCORES 的分数这里用不上（前端只关心顺序），member 才是要还原的 clipID
 				ids = append(ids, fmt.Sprint(z.Member))
 			}
 			return s.hydrate(ctx, ids), nil
-		}
-		if err != nil {
-			log.Printf("warn: hot 读 Redis 失败，回退 MySQL: %v", err)
 		}
 	}
 	return s.repo.HotFallback(limit)

@@ -8,6 +8,7 @@ import (
 	"gorm.io/gorm"
 
 	"cliploop/internal/db"
+	"cliploop/internal/metrics"
 	"cliploop/internal/model"
 	"cliploop/internal/repo"
 )
@@ -181,6 +182,7 @@ func (s *InteractService) incrHot(ctx context.Context, clipID uint, delta int64)
 		return
 	}
 	if err := s.rdb.ZIncrBy(ctx, db.KeyHot, float64(delta), clipIDStr(clipID)).Err(); err != nil {
+		metrics.DegradeTotal.WithLabelValues("hot_write", "error").Inc()
 		log.Printf("warn: ZINCRBY hot 失败(clip=%d, delta=%d): %v", clipID, delta, err)
 	}
 }
